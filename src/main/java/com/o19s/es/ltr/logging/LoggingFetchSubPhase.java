@@ -48,7 +48,6 @@ import org.opensearch.search.fetch.FetchSubPhase;
 import org.opensearch.search.fetch.FetchSubPhaseProcessor;
 import org.opensearch.search.rescore.QueryRescorer;
 import org.opensearch.search.rescore.RescoreContext;
-import org.opensearch.ltr.settings.LTRSettings;
 
 import com.o19s.es.ltr.feature.FeatureSet;
 import com.o19s.es.ltr.query.RankerQuery;
@@ -101,17 +100,15 @@ public class LoggingFetchSubPhase implements FetchSubPhase {
         Query combined = builder.build();
         Query rewritten = searcher.rewrite(combined);
 
-        if (LTRSettings.isLTRLoggingUseGlobalStats()) {
-            // Prime DFS stats so feature logging uses global collection/term stats (dfs_query_then_fetch)
-            Set<Term> terms = new HashSet<>();
-            rewritten.visit(QueryVisitor.termCollector(terms));
-            for (Term t : terms) {
-                TermStates ts = TermStates.build(searcher, t, true);
-                if (ts != null && ts.docFreq() > 0) {
-                    // Trigger collection and term statistics to ensure DFS-aware weighting
-                    searcher.collectionStatistics(t.field());
-                    searcher.termStatistics(t, ts.docFreq(), ts.totalTermFreq());
-                }
+        // Prime DFS stats so feature logging uses global collection/term stats (dfs_query_then_fetch)
+        Set<Term> terms = new HashSet<>();
+        rewritten.visit(QueryVisitor.termCollector(terms));
+        for (Term t : terms) {
+            TermStates ts = TermStates.build(searcher, t, true);
+            if (ts != null && ts.docFreq() > 0) {
+                // Trigger collection and term statistics to ensure DFS-aware weighting
+                searcher.collectionStatistics(t.field());
+                searcher.termStatistics(t, ts.docFreq(), ts.totalTermFreq());
             }
         }
 
