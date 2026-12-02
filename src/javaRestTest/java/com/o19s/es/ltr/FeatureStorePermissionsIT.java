@@ -219,6 +219,26 @@ public class FeatureStorePermissionsIT extends OpenSearchRestTestCase {
         assertStatus(404, as(WRITER, "GET", "/_ltr/missing/_feature/f1", null));
     }
 
+    public void testAClosedStoreCanBeDeleted() throws IOException {
+        adminClient().performRequest(new Request("PUT", "/_ltr/closed"));
+        try {
+            int closeStatus;
+            try {
+                closeStatus = adminClient().performRequest(new Request("POST", "/.ltrstore_closed/_close")).getStatusLine().getStatusCode();
+            } catch (ResponseException e) {
+                closeStatus = e.getResponse().getStatusLine().getStatusCode();
+            }
+            // With system index protection on, only the admin certificate can close a store index.
+            assumeTrue("closing a protected store index needs the admin certificate", closeStatus == 200);
+            assertStatus(200, as(WRITER, "DELETE", "/_ltr/closed", null));
+            assertFalse(listStores().containsKey("closed"));
+        } finally {
+            Request delete = new Request("DELETE", "/_ltr/closed");
+            delete.addParameter("ignore", "404");
+            adminClient().performRequest(delete);
+        }
+    }
+
     public void testAnAliasWithAStoreNameIsRejected() throws IOException {
         Request alias = new Request("POST", "/_aliases");
         alias.setJsonEntity("{\"actions\":[{\"add\":{\"index\":\"" + VALIDATION_INDEX + "\",\"alias\":\".ltrstore_alias\"}}]}");
@@ -232,6 +252,12 @@ public class FeatureStorePermissionsIT extends OpenSearchRestTestCase {
             assertStatus(400, as(WRITER, "GET", "/_ltr/alias/_feature/f1", null));
             assertStatus(400, as(WRITER, "DELETE", "/_ltr/alias/_feature/f1", null));
             assertStatus(400, as(WRITER, "GET", "/_ltr/alias", null));
+            assertStatus(400, as(WRITER, "DELETE", "/_ltr/alias", null));
+            assertEquals(
+                "the index behind the alias survives",
+                200,
+                adminClient().performRequest(new Request("GET", "/" + VALIDATION_INDEX + "/_doc/1")).getStatusLine().getStatusCode()
+            );
             Response all = as(WRITER, "GET", "/_ltr/*/_feature", null);
             assertStatus(200, all);
             assertFalse("a wildcard does not expand to the alias: " + body(all), body(all).contains(VALIDATION_INDEX));

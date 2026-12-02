@@ -309,13 +309,18 @@ public class TransportActionsPluginSubjectTests extends OpenSearchTestCase {
 
     public void testDeleteStoreDeletesAsTheSubject() throws Exception {
         responses.put(DeleteIndexAction.NAME, () -> new AcknowledgedResponse(true));
-        TransportDeleteStoreAction action = new TransportDeleteStoreAction(transportService, actionFilters, pluginClient);
+        TransportDeleteStoreAction action = new TransportDeleteStoreAction(transportService, actionFilters, clusterService, pluginClient);
 
         Outcome<AcknowledgedResponse> outcome = new Outcome<>();
         action.doExecute(task(), new DeleteStoreAction.DeleteStoreRequest(STORE), outcome);
 
         outcome.assertResponseInCallerContext();
         assertEquals(List.of(call(DeleteIndexAction.NAME, STORE, SUBJECT)), calls);
+        // The delete keeps the default options, which do not follow an alias and allow a closed store.
+        org.opensearch.action.admin.indices.delete.DeleteIndexRequest delete =
+            (org.opensearch.action.admin.indices.delete.DeleteIndexRequest) requests.get(0);
+        assertEquals(new org.opensearch.action.admin.indices.delete.DeleteIndexRequest().indicesOptions(), delete.indicesOptions());
+        assertTrue(delete.indicesOptions().ignoreAliases());
     }
 
     public void testDeleteStoreAcceptsOnlyOneStore() {
@@ -489,6 +494,11 @@ public class TransportActionsPluginSubjectTests extends OpenSearchTestCase {
                     new SearchStoreElementsAction.SearchStoreElementsRequest(STORE + "," + alias, StoredFeature.TYPE, null, 0, 20),
                     new Outcome<>()
                 )
+        );
+        expectThrows(
+            IllegalArgumentException.class,
+            () -> new TransportDeleteStoreAction(transportService, actionFilters, clusterService, pluginClient)
+                .doExecute(task(), new DeleteStoreAction.DeleteStoreRequest(alias), new Outcome<>())
         );
         expectThrows(
             IllegalArgumentException.class,
