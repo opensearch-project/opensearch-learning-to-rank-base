@@ -407,6 +407,8 @@ if (Boolean.getBoolean('security.enabled')) {
   // The same permission checks with system index protection on, where the plugin is granted only its own indices.
   // The YAML suite does not run here: its cleanup deletes the store indices directly, which protection forbids.
   testClusters.register('integTestSystemIndexProtection') {
+    // Two nodes, so requests that fan out to every node, such as the cache clear, cross the transport layer.
+    numberOfNodes = 2
     plugin(project.tasks.bundlePlugin.archiveFile)
     configureSecureCluster(delegate)
     setting 'plugins.security.system_indices.enabled', 'true'
