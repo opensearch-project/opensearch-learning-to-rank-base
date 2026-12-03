@@ -29,6 +29,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
@@ -56,6 +57,7 @@ public class LoggingFetchSubPhase implements FetchSubPhase {
 
         BooleanQuery.Builder builder = new BooleanQuery.Builder();
         List<HitLogConsumer> loggers = new ArrayList<>();
+        List<RankerQuery> rankerQueries = new ArrayList<>();
         Map<String, Query> namedQueries = context.parsedQuery().namedFilters();
         boolean hasNamedQueryLogSpecs = ext.logSpecsStream().anyMatch((l) -> l.getNamedQuery() != null);
 
@@ -65,12 +67,14 @@ public class LoggingFetchSubPhase implements FetchSubPhase {
                 Tuple<RankerQuery, HitLogConsumer> query = extractQuery(l, namedQueries);
                 builder.add(new BooleanClause(query.v1(), BooleanClause.Occur.MUST));
                 loggers.add(query.v2());
+                rankerQueries.add(query.v1());
             });
 
             ext.logSpecsStream().filter((l) -> l.getRescoreIndex() != null).forEach((l) -> {
                 Tuple<RankerQuery, HitLogConsumer> query = extractRescore(l, context.rescore());
                 builder.add(new BooleanClause(query.v1(), BooleanClause.Occur.MUST));
                 loggers.add(query.v2());
+                rankerQueries.add(query.v1());
             });
         } else if (!hasNamedQueryLogSpecs) {
             // Rescore-only: user only requested rescore logging, not named query logging.
@@ -89,9 +93,33 @@ public class LoggingFetchSubPhase implements FetchSubPhase {
             return null;
         }
 
-        Weight w = context.searcher().rewrite(builder.build()).createWeight(context.searcher(), ScoreMode.COMPLETE, 1.0F);
+        IndexSearcher searcher = context.searcher();
+        Query combined = builder.build();
+        Query rewritten = searcher.rewrite(combined);
 
-        return new LoggingFetchSubPhaseProcessor(w, loggers);
+        // Bridge DFS-aware Weights from the query phase into fetch via ThreadLocal:
+        // merge per-request caches from all RankerQueries involved in logging and set them
+        // so that RankerQuery#createWeightInternal reuses DFS-built Weights rather than creating new ones.
+        Map<Query, Weight> mergedCache = new HashMap<>();
+        for (RankerQuery rq : rankerQueries) {
+            Map<Query, Weight> c = rq.getPerRequestWeightCache();
+            if (c != null && !c.isEmpty()) {
+                mergedCache.putAll(c);
+            }
+        }
+        boolean setCache = false;
+        if (!mergedCache.isEmpty()) {
+            RankerQuery.setPerRequestWeightCache(mergedCache);
+            setCache = true;
+        }
+        try {
+            Weight w = rewritten.createWeight(searcher, ScoreMode.COMPLETE, 1.0F);
+            return new LoggingFetchSubPhaseProcessor(w, loggers);
+        } finally {
+            if (setCache) {
+                RankerQuery.clearPerRequestWeightCache();
+            }
+        }
     }
 
     private Tuple<RankerQuery, HitLogConsumer> extractQuery(LoggingSearchExtBuilder.LogSpec logSpec, Map<String, Query> namedQueries) {
@@ -262,6 +290,10 @@ public class LoggingFetchSubPhase implements FetchSubPhase {
                 currentLog.add(logEntry);
             }
             return extraLogging;
+        }
+
+        int featureCount() {
+            return set.size();
         }
 
         void nextDoc(SearchHit hit) {
