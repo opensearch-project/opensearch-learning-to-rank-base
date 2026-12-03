@@ -150,7 +150,8 @@ public class LoggingDfsConsistencyIT extends BaseIntegrationTest {
             .featureSetName(FEATURE_SET)
             .params(Collections.singletonMap("query", "unused"))
             .queryName("test")
-            .boost(random().nextInt(3));
+            // A boost of 0 makes Lucene stop scoring the clause, so DFS never collects the feature's term statistics.
+            .boost(1 + random().nextInt(2));
 
         // Search 1: filter to doc on shard 0
         QueryBuilder query0 = QueryBuilders
