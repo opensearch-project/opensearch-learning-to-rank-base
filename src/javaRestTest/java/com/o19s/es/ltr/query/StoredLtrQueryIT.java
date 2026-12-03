@@ -120,10 +120,9 @@ public class StoredLtrQueryIT extends BaseIntegrationTest {
 
         SearchResponse sr = sb.get();
         assertEquals(1, sr.getHits().getTotalHits().value());
-        // As of Lucene 10, BM25 no longer multiplies scores by (k1+1), so scores drop by ~2.2x See:
-        // https://issues.apache.org/jira/browse/LUCENE-8563
-        assertThat(sr.getHits().getAt(0).getScore(), Matchers.greaterThanOrEqualTo(13.0f));
-        assertThat(sr.getHits().getAt(0).getScore(), Matchers.lessThanOrEqualTo(14.0f));
+        float feature1 = baseScore("field1", "hello");
+        // feature1 * 1 + feature6 (= feature1 * extra_multiplier) * 1
+        assertScore(feature1 + 100 * feature1, sr);
     }
 
     public void testFullUsecase() throws Exception {
@@ -222,12 +221,10 @@ public class StoredLtrQueryIT extends BaseIntegrationTest {
 
         SearchResponse sr = sb.get();
         assertEquals(1, sr.getHits().getTotalHits().value());
-
-        if (negativeScore) {
-            assertThat(sr.getHits().getAt(0).getScore(), Matchers.lessThanOrEqualTo(-10.0f));
-        } else {
-            assertThat(sr.getHits().getAt(0).getScore(), Matchers.greaterThanOrEqualTo(10.0f));
-        }
+        float feature1 = baseScore("field1", "hello");
+        // query "hello": feature2 = 0, feature3 = 1, feature4 = feature5 = feature1, feature6 = feature1 * 10
+        // feature1 - feature2 + 10 * feature3 + feature4 + feature5 + feature6
+        assertScore(feature1 + 10 + feature1 + feature1 + 10 * feature1, sr);
 
         negativeScore = true;
         params.put("query", negativeScore ? "bonjour" : "hello");
@@ -246,12 +243,10 @@ public class StoredLtrQueryIT extends BaseIntegrationTest {
 
         sr = sb.get();
         assertEquals(1, sr.getHits().getTotalHits().value());
-
-        if (negativeScore) {
-            assertThat(sr.getHits().getAt(0).getScore(), Matchers.lessThanOrEqualTo(-10.0f));
-        } else {
-            assertThat(sr.getHits().getAt(0).getScore(), Matchers.greaterThanOrEqualTo(10.0f));
-        }
+        float feature2 = baseScore("field2", "bonjour");
+        // query "bonjour": feature1 = feature4 = feature6 = 0, feature3 = -1, feature5 = feature2 * -1
+        // feature1 - feature2 + 10 * feature3 + feature4 + feature5 + feature6
+        assertScore(-feature2 - 10 - feature2, sr);
 
         // Test profiling
         sb = client()
@@ -287,8 +282,7 @@ public class StoredLtrQueryIT extends BaseIntegrationTest {
 
         sr = sb.get();
         assertEquals(1, sr.getHits().getTotalHits().value());
-        assertThat(sr.getHits().getAt(0).getScore(), Matchers.greaterThan(0.0f));
-        assertThat(sr.getHits().getAt(0).getScore(), Matchers.lessThanOrEqualTo(1.0f));
+        assertScore(feature1, sr);
 
         // we use feature 5 with query time positive int multiplier passed to feature5
         params.put("query", "hello");
@@ -309,9 +303,8 @@ public class StoredLtrQueryIT extends BaseIntegrationTest {
             );
         sr = sb.get();
         assertEquals(1, sr.getHits().getTotalHits().value());
-        // See: https://issues.apache.org/jira/browse/LUCENE-8563
-        assertThat(sr.getHits().getAt(0).getScore(), Matchers.greaterThan(12.0f));
-        assertThat(sr.getHits().getAt(0).getScore(), Matchers.lessThan(14.0f));
+        // feature1 - feature2 (= 0) + feature5 (= feature1 * 100)
+        assertScore(feature1 + 100 * feature1, sr);
 
         // we use feature 5 with query time negative double multiplier passed to feature5
         params.put("query", "hello");
@@ -332,9 +325,8 @@ public class StoredLtrQueryIT extends BaseIntegrationTest {
             );
         sr = sb.get();
         assertEquals(1, sr.getHits().getTotalHits().value());
-        // See: https://issues.apache.org/jira/browse/LUCENE-8563
-        assertThat(sr.getHits().getAt(0).getScore(), Matchers.lessThan(-12.0f));
-        assertThat(sr.getHits().getAt(0).getScore(), Matchers.greaterThan(-14.0f));
+        // feature1 - feature2 (= 0) + feature5 (= feature1 * -100.55)
+        assertScore(feature1 - 100.55f * feature1, sr);
 
         // we use feature1 and feature6(ScriptFeature)
         params.put("query", "hello");
@@ -355,8 +347,8 @@ public class StoredLtrQueryIT extends BaseIntegrationTest {
             );
         sr = sb.get();
         assertEquals(1, sr.getHits().getTotalHits().value());
-        // See: https://issues.apache.org/jira/browse/LUCENE-8563
-        assertThat(sr.getHits().getAt(0).getScore(), Matchers.greaterThan(1.3f));
+        // feature1 + feature6 (= feature1 * 10)
+        assertScore(feature1 + 10 * feature1, sr);
 
         StoredLtrModel model = getElement(StoredLtrModel.class, StoredLtrModel.TYPE, "my_model");
         CachesStatsNodesResponse stats = client()
@@ -393,6 +385,22 @@ public class StoredLtrQueryIT extends BaseIntegrationTest {
             expectThrows(ExecutionException.class, () -> builder.execute().get()).getMessage(),
             containsString("refers to unknown feature")
         );
+    }
+
+    /**
+     * Score of a plain match query on the single test document. Used as the baseline for the feature values,
+     * so that the assertions don't depend on the exact similarity implementation (e.g. LUCENE-8563).
+     */
+    private float baseScore(String field, String text) {
+        SearchResponse sr = client().prepareSearch("test_index").setQuery(QueryBuilders.matchQuery(field, text)).get();
+        assertEquals(1, sr.getHits().getTotalHits().value());
+        float score = sr.getHits().getAt(0).getScore();
+        assertThat(score, Matchers.greaterThan(0.0f));
+        return score;
+    }
+
+    private static void assertScore(float expected, SearchResponse sr) {
+        assertEquals(expected, sr.getHits().getAt(0).getScore(), Math.max(1e-5f, Math.abs(expected) * 1e-5f));
     }
 
     public void buildIndex() {
