@@ -314,22 +314,31 @@ public class RankerQuery extends Query {
         FVLtrRankerWrapper ltrRankerWrapper = new FVLtrRankerWrapper(ranker);
         LtrRewriteContext context = new LtrRewriteContext(ranker, CURRENT_VECTOR::get);
         for (Query q : queries) {
-            if (q instanceof LtrRewritableQuery) {
+            // Queries that are rewritten against the per-weight LtrRewriteContext are bound to this weight's
+            // ranker wrapper and feature vector supplier. They must not be cached or shared across weights, and
+            // some (e.g. FVDerivedExpressionQuery) deliberately do not support hashCode/equals.
+            boolean cacheable = !(q instanceof LtrRewritableQuery);
+            if (!cacheable) {
                 q = ((LtrRewritableQuery) q).ltrRewrite(context);
             }
             // Rewrite the feature query with the IndexSearcher to derive a stable key across phases
             // (avoids cache misses when fetch pre-rewrites the RankerQuery).
             Query rq = q.rewrite(searcher);
-            // Prefer a thread-local cache if present (can be set from fetch using the query-phase cache),
-            // otherwise fall back to the instance-scoped cache captured during query-phase scoring.
-            Map<Query, Weight> cache = PER_REQUEST_WEIGHT_CACHE.get();
-            if (cache == null) {
-                cache = perRequestWeightCache;
-            }
-            Weight cw = cache.get(rq);
-            if (cw == null) {
+            Weight cw;
+            if (cacheable) {
+                // Prefer a thread-local cache if present (can be set from fetch using the query-phase cache),
+                // otherwise fall back to the instance-scoped cache captured during query-phase scoring.
+                Map<Query, Weight> cache = PER_REQUEST_WEIGHT_CACHE.get();
+                if (cache == null) {
+                    cache = perRequestWeightCache;
+                }
+                cw = cache.get(rq);
+                if (cw == null) {
+                    cw = searcher.createWeight(rq, ScoreMode.COMPLETE, boost);
+                    cache.put(rq, cw);
+                }
+            } else {
                 cw = searcher.createWeight(rq, ScoreMode.COMPLETE, boost);
-                cache.put(rq, cw);
             }
             weights.add(cw);
         }
