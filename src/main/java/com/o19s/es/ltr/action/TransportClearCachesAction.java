@@ -1,4 +1,5 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright [2017] Wikimedia Foundation
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -81,7 +82,7 @@ public class TransportClearCachesAction extends
 
     @Override
     protected ClearCachesNodeResponse newNodeResponse(StreamInput in) throws IOException {
-        return null; // TODO
+        return new ClearCachesNodeResponse(in);
     }
 
     @Override

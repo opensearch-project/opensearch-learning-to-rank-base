@@ -1,4 +1,5 @@
 /*
+ * SPDX-License-Identifier: Apache-2.0
  * Copyright [2017] Wikimedia Foundation
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -182,7 +183,7 @@ public class StoredLtrQueryBuilder extends AbstractQueryBuilder<StoredLtrQueryBu
 
     private RankerQuery doToQueryInternal(QueryShardContext context) throws IOException {
         String indexName = storeName != null ? IndexFeatureStore.indexName(storeName) : IndexFeatureStore.DEFAULT_STORE;
-        FeatureStore store = storeLoader.load(indexName, context::getClient);
+        FeatureStore store = storeLoader.load(indexName);
         LtrQueryContext ltrQueryContext = new LtrQueryContext(
             context,
             activeFeatures == null ? Collections.emptySet() : new HashSet<>(activeFeatures)
