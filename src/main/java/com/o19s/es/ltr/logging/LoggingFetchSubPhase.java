@@ -93,21 +93,6 @@ public class LoggingFetchSubPhase implements FetchSubPhase {
             return null;
         }
 
-        // Option C: If query-phase feature caches are present for all RankerQueries,
-        // render logs directly from caches without rebuilding Weights or rescoring.
-        List<Map<Integer, float[]>> featureCaches = new ArrayList<>();
-        boolean useCachedRender = !rankerQueries.isEmpty();
-        for (RankerQuery rq : rankerQueries) {
-            Map<Integer, float[]> fc = rq.getFeatureScoreCache();
-            if (fc == null || fc.isEmpty()) {
-                useCachedRender = false;
-            }
-            featureCaches.add(fc);
-        }
-        if (useCachedRender) {
-            return new CachedLoggingFetchSubPhaseProcessor(loggers, featureCaches);
-        }
-
         IndexSearcher searcher = context.searcher();
         Query combined = builder.build();
         Query rewritten = searcher.rewrite(combined);
@@ -236,51 +221,6 @@ public class LoggingFetchSubPhase implements FetchSubPhase {
                 loggers.forEach((l) -> l.nextDoc(hitContext.hit()));
                 // Scoring will trigger log collection
                 scorer.score();
-            }
-        }
-    }
-
-    /**
-     * Option C: Cached render-only processor. Uses feature vectors computed during query-phase to render logs in fetch.
-     * No Weights or Scorers are created, preserving DFS/global stats consistency and avoiding rescoring.
-     */
-    static class CachedLoggingFetchSubPhaseProcessor implements FetchSubPhaseProcessor {
-        private final List<HitLogConsumer> loggers;
-        private final List<Map<Integer, float[]>> featureCaches;
-        private int docBase;
-
-        CachedLoggingFetchSubPhaseProcessor(List<HitLogConsumer> loggers, List<Map<Integer, float[]>> featureCaches) {
-            this.loggers = loggers;
-            this.featureCaches = featureCaches;
-        }
-
-        @Override
-        public void setNextReader(LeafReaderContext readerContext) {
-            this.docBase = readerContext.docBase;
-        }
-
-        @Override
-        public void process(HitContext hitContext) throws IOException {
-            int absDocId = docBase + hitContext.docId();
-
-            // All caches were verified non-empty in getProcessor(). Render logs from caches.
-            for (int i = 0; i < loggers.size(); i++) {
-                HitLogConsumer consumer = loggers.get(i);
-                Map<Integer, float[]> cache = featureCaches.get(i);
-                float[] vec = (cache != null) ? cache.get(absDocId) : null;
-                if (vec == null) {
-                    // If a doc is unexpectedly missing from cache, skip silently (best-effort).
-                    // We intentionally do NOT fallback to rescoring here to avoid DFS mismatch.
-                    continue;
-                }
-                consumer.nextDoc(hitContext.hit());
-                int limit = Math.min(vec.length, consumer.featureCount());
-                for (int ord = 0; ord < limit; ord++) {
-                    float v = vec[ord];
-                    if (!Float.isNaN(v)) {
-                        consumer.accept(ord, v);
-                    }
-                }
             }
         }
     }

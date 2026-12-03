@@ -24,6 +24,7 @@ import java.util.stream.Stream;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreScorer;
 import org.apache.lucene.search.ConstantScoreWeight;
 import org.apache.lucene.search.DisiPriorityQueue;
@@ -170,9 +171,12 @@ public class RankerQuery extends Query {
         LTRStats ltrStats
     ) {
         List<Query> queries = features.toQueries(context, params);
-        // Option C: default to enabling per-doc feature score cache during query-phase scoring
-        // to allow fetch-phase render without rescoring. Respect an explicit `false` to disable.
-        Map<Integer, float[]> featureScoreCache = (featureScoreCacheFlag != null && !featureScoreCacheFlag) ? null : new HashMap<>();
+        // The per-doc feature score cache stores boosted query-phase scores and skips scorers that emit extra
+        // logging, so it is only enabled on request.
+        Map<Integer, float[]> featureScoreCache = null;
+        if (null != featureScoreCacheFlag && featureScoreCacheFlag) {
+            featureScoreCache = new HashMap<>();
+        }
         return new RankerQuery(queries, features, ranker, featureScoreCache, ltrStats);
     }
 
@@ -189,9 +193,15 @@ public class RankerQuery extends Query {
 
     public RankerQuery toLoggerQuery(LogLtrRanker.LogConsumer consumer) {
         NullRanker newRanker = new NullRanker(features.size());
-        Map<Integer, float[]> cache = featureScoreCache != null ? featureScoreCache : new HashMap<>();
         // Preserve the per-request Weight cache so fetch can reuse DFS-built Weights from query phase.
-        return new RankerQuery(queries, features, new LogLtrRanker(newRanker, consumer), cache, ltrStats, perRequestWeightCache);
+        return new RankerQuery(
+            queries,
+            features,
+            new LogLtrRanker(newRanker, consumer),
+            featureScoreCache,
+            ltrStats,
+            perRequestWeightCache
+        );
     }
 
     @Override
@@ -332,10 +342,12 @@ public class RankerQuery extends Query {
                 if (cache == null) {
                     cache = perRequestWeightCache;
                 }
-                cw = cache.get(rq);
+                // The Weight depends on the boost it was created with, so the boost is part of the key.
+                Query key = boost == 1f ? rq : new BoostQuery(rq, boost);
+                cw = cache.get(key);
                 if (cw == null) {
                     cw = searcher.createWeight(rq, ScoreMode.COMPLETE, boost);
-                    cache.put(rq, cw);
+                    cache.put(key, cw);
                 }
             } else {
                 cw = searcher.createWeight(rq, ScoreMode.COMPLETE, boost);
