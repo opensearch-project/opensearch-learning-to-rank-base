@@ -82,7 +82,7 @@ public class TransportClearCachesAction extends
 
     @Override
     protected ClearCachesNodeResponse newNodeResponse(StreamInput in) throws IOException {
-        return null; // TODO
+        return new ClearCachesNodeResponse(in);
     }
 
     @Override
