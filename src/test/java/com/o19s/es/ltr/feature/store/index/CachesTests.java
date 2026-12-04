@@ -22,6 +22,7 @@ import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
 import org.apache.lucene.tests.util.LuceneTestCase;
+import org.apache.lucene.tests.util.TestRuleLimitSysouts;
 import org.apache.lucene.util.RamUsageEstimator;
 import org.opensearch.common.settings.ClusterSettings;
 import org.opensearch.common.settings.Settings;
@@ -37,6 +38,8 @@ import com.o19s.es.ltr.feature.store.MemStore;
 import com.o19s.es.ltr.feature.store.StoredFeature;
 import com.o19s.es.ltr.feature.store.StoredFeatureSet;
 
+// The concurrent rebuild test logs one INFO line per rebuild.
+@TestRuleLimitSysouts.Limit(bytes = 1 << 20)
 public class CachesTests extends LuceneTestCase {
     private static final long ONE_MB = RamUsageEstimator.ONE_MB;
 
@@ -203,9 +206,118 @@ public class CachesTests extends LuceneTestCase {
         assertEquals(ONE_MB * 50, caches.getMaxWeight());
     }
 
-    public void testOnlyMaxMemIsDynamic() {
+    public void testAllCacheSettingsAreDynamic() {
         assertTrue(Caches.LTR_CACHE_MEM_SETTING.isDynamic());
-        assertFalse(Caches.LTR_CACHE_EXPIRE_AFTER_WRITE.isDynamic());
-        assertFalse(Caches.LTR_CACHE_EXPIRE_AFTER_READ.isDynamic());
+        assertTrue(Caches.LTR_CACHE_EXPIRE_AFTER_WRITE.isDynamic());
+        assertTrue(Caches.LTR_CACHE_EXPIRE_AFTER_READ.isDynamic());
+    }
+
+    public void testChangingExpiryRebuildsCachesAndResetsStats() throws IOException {
+        MemStore memStore = new MemStore();
+        StoredFeature feat = LtrTestUtils.randomFeature();
+        StoredFeatureSet set = LtrTestUtils.randomFeatureSet();
+        CompiledLtrModel model = LtrTestUtils.buildRandomModel();
+        memStore.add(feat);
+        memStore.add(set);
+        memStore.add(model);
+
+        Caches caches = newCaches(new ByteSizeValue(ONE_MB * 10));
+        CachedFeatureStore store = new CachedFeatureStore(memStore, caches);
+        store.load(feat.name());
+        store.loadSet(set.name());
+        store.loadModel(model.name());
+        assertEquals(3, caches.getPerStoreStats(memStore.getStoreName()).totalCount());
+        Object oldFeatureCache = caches.featureCache();
+
+        caches.setExpireAfterWrite(TimeValue.timeValueMinutes(5));
+
+        assertNotSame(oldFeatureCache, caches.featureCache());
+        assertEquals(0, caches.featureCache().count());
+        assertEquals(0, caches.featureSetCache().count());
+        assertEquals(0, caches.modelCache().count());
+        assertEquals(0, caches.featureCache().stats().getMisses());
+        assertEquals(0, caches.getPerStoreStats(memStore.getStoreName()).totalCount());
+        assertEquals(0, caches.getPerStoreStats(memStore.getStoreName()).totalRam());
+        // The limit is carried over and the new caches work.
+        assertEquals(ONE_MB * 10, caches.featureCache().getMaximumWeight());
+        store.load(feat.name());
+        assertEquals(1, caches.getPerStoreStats(memStore.getStoreName()).totalCount());
+
+        caches.setExpireAfterAccess(TimeValue.timeValueMinutes(5));
+        assertEquals(0, caches.getPerStoreStats(memStore.getStoreName()).totalCount());
+    }
+
+    public void testUnchangedExpiryDoesNotRebuild() throws IOException {
+        MemStore memStore = new MemStore();
+        StoredFeature feat = LtrTestUtils.randomFeature();
+        memStore.add(feat);
+        Caches caches = newCaches(new ByteSizeValue(ONE_MB * 10));
+        new CachedFeatureStore(memStore, caches).load(feat.name());
+
+        caches.setExpireAfterWrite(TimeValue.timeValueHours(1));
+        caches.setExpireAfterAccess(TimeValue.timeValueHours(1));
+
+        assertEquals(1, caches.featureCache().count());
+        assertEquals(1, caches.getPerStoreStats(memStore.getStoreName()).totalCount());
+    }
+
+    public void testExpiryChangeKeepsMaxMemFromEarlierUpdate() {
+        Caches caches = newCaches(new ByteSizeValue(ONE_MB * 10));
+        caches.setMaxMem(new ByteSizeValue(ONE_MB * 20));
+        caches.setExpireAfterWrite(TimeValue.timeValueMinutes(5));
+        assertEquals(ONE_MB * 20, caches.modelCache().getMaximumWeight());
+    }
+
+    public void testClusterSettingsUpdateAppliesNewExpiry() {
+        Caches caches = newCaches(new ByteSizeValue(ONE_MB * 10));
+        Object before = caches.modelCache();
+        ClusterSettings clusterSettings = new ClusterSettings(
+            Settings.EMPTY,
+            new java.util.HashSet<>(java.util.Arrays.asList(Caches.LTR_CACHE_EXPIRE_AFTER_WRITE, Caches.LTR_CACHE_EXPIRE_AFTER_READ))
+        );
+        clusterSettings.addSettingsUpdateConsumer(Caches.LTR_CACHE_EXPIRE_AFTER_WRITE, caches::setExpireAfterWrite);
+        clusterSettings.addSettingsUpdateConsumer(Caches.LTR_CACHE_EXPIRE_AFTER_READ, caches::setExpireAfterAccess);
+
+        clusterSettings.applySettings(Settings.builder().put("ltr.caches.expire_after_write", "5m").build());
+        assertNotSame(before, caches.modelCache());
+    }
+
+    /**
+     * Loads race with rebuilds on many threads. After everything settles the per-store stats must equal what the
+     * live caches actually hold: a load that lands in a replaced cache must not leave stats counted forever.
+     */
+    public void testConcurrentLoadsDuringRebuildsKeepStatsConsistent() throws Exception {
+        MemStore memStore = new MemStore();
+        StoredFeature feat = LtrTestUtils.randomFeature();
+        memStore.add(feat);
+        Caches caches = newCaches(new ByteSizeValue(ONE_MB * 10));
+        CachedFeatureStore store = new CachedFeatureStore(memStore, caches);
+
+        int loaders = 4;
+        java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean();
+        java.util.concurrent.atomic.AtomicReference<Throwable> failure = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread[] threads = new Thread[loaders];
+        for (int i = 0; i < loaders; i++) {
+            threads[i] = new Thread(() -> {
+                try {
+                    while (stop.get() == false) {
+                        store.load(feat.name());
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            });
+            threads[i].start();
+        }
+        for (int i = 0; i < 200; i++) {
+            caches.setExpireAfterWrite(TimeValue.timeValueMinutes(10 + i));
+        }
+        stop.set(true);
+        for (Thread t : threads) {
+            t.join();
+        }
+        assertNull(failure.get());
+
+        assertEquals(caches.featureCache().count(), caches.getPerStoreStats(memStore.getStoreName()).totalCount());
     }
 }
