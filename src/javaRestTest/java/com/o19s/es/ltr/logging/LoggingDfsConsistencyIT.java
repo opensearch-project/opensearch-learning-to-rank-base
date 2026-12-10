@@ -25,6 +25,7 @@ import org.opensearch.index.query.WrapperQueryBuilder;
 import org.opensearch.search.SearchHit;
 import org.opensearch.search.SearchHits;
 import org.opensearch.search.builder.SearchSourceBuilder;
+import org.opensearch.search.rescore.QueryRescorerBuilder;
 
 import com.o19s.es.ltr.LtrTestUtils;
 import com.o19s.es.ltr.action.BaseIntegrationTest;
@@ -187,6 +188,43 @@ public class LoggingDfsConsistencyIT extends BaseIntegrationTest {
 
         // Assertion: with global stats applied during logging, df-based feature values should be identical.
         assertEquals("Logged feature value should be consistent across shards with dfs_query_then_fetch", v0, v1, 0.0f);
+    }
+
+    /**
+     * Same consistency check as above, but the LTR query is only used as a rescorer and only rescore logging
+     * is requested (no named query logging). The logged value must still come from the DFS-aware query-phase stats.
+     */
+    public void testDfsQueryThenFetch_RescoreOnlyFeatureLogsUseGlobalStats() throws Exception {
+        prepareDfFeature();
+
+        Map<String, TestDoc> docs = buildTwoShardIndexWithDfSkew();
+        List<String> ids = new ArrayList<>(docs.keySet());
+        Collections.sort(ids);
+
+        StoredLtrQueryBuilder ltr = new StoredLtrQueryBuilder(LtrTestUtils.nullLoader())
+            .featureSetName(FEATURE_SET)
+            .params(Collections.singletonMap("query", "unused"))
+            .queryName("test_rescore")
+            .boost(1.0f);
+
+        float[] values = new float[2];
+        for (int i = 0; i < 2; i++) {
+            SearchSourceBuilder source = new SearchSourceBuilder()
+                .query(QueryBuilders.idsQuery().addIds(ids.get(i)))
+                .fetchSource(false)
+                .size(1)
+                .addRescorer(new QueryRescorerBuilder(new WrapperQueryBuilder(ltr.toString())))
+                .ext(Collections.singletonList(new LoggingSearchExtBuilder().addRescoreLogging(LOGGER, 0, true)));
+            SearchResponse resp = client().prepareSearch(INDEX).setSearchType(SearchType.DFS_QUERY_THEN_FETCH).setSource(source).get();
+            values[i] = getLoggedFeatureValue(resp);
+        }
+
+        assertEquals(
+            "Rescore-only logged feature value should be consistent across shards with dfs_query_then_fetch",
+            values[0],
+            values[1],
+            0.0f
+        );
     }
 
     private float getLoggedFeatureValue(SearchResponse resp) {

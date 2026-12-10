@@ -1,38 +1,44 @@
-# Logging DFS Consistency
+# Logging DFS consistency
 
-Context: Feature logging should be consistent across shards when using dfs_query_then_fetch. This document summarizes the implementation approach and relevant code paths.
+Feature logging gives the same values on every shard under `dfs_query_then_fetch`. A feature that depends on term or collection statistics (df, idf, BM25 scores) is computed from the global statistics, not from the statistics of the shard that holds the hit.
 
-What changed
-- Option C: Query-phase feature logging + fetch render. Feature values are computed during the query phase (under dfs_query_then_fetch, global stats already apply) and stored per-document; fetch only renders these values, with no rescoring and no Weight creation.
-- Removed legacy manual DFS “priming” during fetch logging.
-- Capture global (DFS) term and collection statistics at Weight construction and reuse them during logging/scoring.
-- Fallback path: when per-doc caches are unavailable, logging fetch bridges DFS-aware Weights from the query phase via a per-request Weight cache and builds one Weight for the combined logging query (previous Option A behavior).
+## How it works
 
-Key code paths
-- com.o19s.es.ltr.logging.LoggingFetchSubPhase
-  - If all referenced RankerQueries expose non-empty per-doc feature caches, returns CachedLoggingFetchSubPhaseProcessor which renders logs directly from caches (no Weights/Scorers created in fetch).
-  - If caches are missing, falls back to bridging DFS-aware Weights from the query phase via RankerQuery.setPerRequestWeightCache(Map<Query, Weight>) and creates a single Weight for the combined rewritten query (legacy Option A).
-- com.o19s.es.ltr.query.RankerQuery
-  - Enables a per-doc feature score cache by default during query-phase scoring (unless explicitly disabled by featureScoreCacheFlag=false).
-  - getFeatureScoreCache() exposes the per-doc cache keyed by absolute shard docId (leaf docId + docBase).
-  - createWeightInternal() builds feature Weights, reusing DFS-aware Weights when a per-request cache is present; RankerWeight/RankerScorer populate and read the per-doc feature cache.
-- com.o19s.es.termstat.TermStatQuery / TermStatScorer / TermStatSupplier
-  - TermStatQuery.TermStatWeight builds TermStates and captures TermStatistics (docFreq, totalTermFreq) and field docCount via IndexSearcher.collectionStatistics() under the correct DFS context.
-  - TermStatScorer delegates to TermStatSupplier.bumpPrecomputed(...) to compute df/idf/tf/ttf/tp using precomputed global stats.
-- com.o19s.es.ltr.feature.store.ScriptFeature
-  - For term stats injection into script features, builds TermStates and calls IndexSearcher.collectionStatistics()/termStatistics() in the Weight constructor. Under dfs_query_then_fetch, these statistics reflect global (DFS) values. Uses TermStatSupplier.bump(...) at scoring time.
+The fetch phase builds its own Weights. `LoggingFetchSubPhase.getProcessor` collects the `RankerQuery` of every log spec (named query or rescore) into one boolean query, rewrites it, and creates a single Weight with `ScoreMode.COMPLETE`. `LoggingFetchSubPhaseProcessor` then scores each hit against that Weight and writes the feature values into the `_ltrlog` field.
 
-Tests
-- LoggingDfsConsistencyIT verifies that df/idf-based feature logs are identical across shards under dfs_query_then_fetch with asymmetric shard-level DFs.
-- TermStatQuery tests cover basic expression behavior, empty terms, matchCount/unique counts, extractTerms, and toString.
-- TermStatSupplier tests verify correct mapping of entrySet() to the underlying stats (df/idf/tf/ttf/tp).
+Nothing from the query phase is reused. The `RankerQuery` instances in the fetch phase are not the ones that scored in the query phase, and their Weight caches start empty. The values are global because each statistic-based feature reads its statistics from the `IndexSearcher` when its Weight is constructed, and under `dfs_query_then_fetch` the searcher returns the global values:
 
-Notable fixes related to this change
-- TermStatSupplier.entrySet() returned the df list for all keys; fixed to return the appropriate lists for idf/tf/ttf/tp.
-- TermStatQuery.TermStatWeight.extractTerms(...) now correctly adds all query terms to the output set.
-- TermStatQuery.toString(String) implemented for improved debugging.
+- `TermStatQuery.TermStatWeight` builds the `TermStates` and captures `TermStatistics` (docFreq, totalTermFreq) and the field doc count through `IndexSearcher.termStatistics()` and `collectionStatistics()`. `TermStatScorer` passes them to `TermStatSupplier.bumpPrecomputed(...)`, which computes df, idf, tf, ttf and tp from the captured values.
+- `ScriptFeature` does the same for term statistics injected into scripts (`params.termStats`), in its Weight constructor.
+- Features built on ordinary Lucene queries, such as `match`, get their statistics through the query's own Weight.
 
-Developer notes
-- Per-request Weight cache is intentionally short-lived (created/reset within LoggingFetchSubPhase.getProcessor) to avoid memory leaks.
-- TermStatWeight.isCacheable(...) returns true for per-leaf reuse; higher-level query caching is not relied upon for logging.
-- When adding new term-stat-based features, ensure they follow the pattern of capturing DFS/global stats at Weight construction for correctness under dfs_query_then_fetch.
+## Weight cache in RankerQuery
+
+`RankerQuery` keeps a map from rewritten feature query and boost to Weight, which `createWeightInternal` fills. `toLoggerQuery()` and `rewrite()` hand the same map to the query they return. Queries that implement `LtrRewritableQuery` are bound to one Weight's feature vector supplier, so they bypass the cache. The boost is part of the key because a Weight depends on the boost it was created with.
+
+## Removed designs
+
+Earlier versions of this change tried other approaches. None is in the code.
+
+- Priming the statistics by hand in `LoggingFetchSubPhase` before creating the Weight. Capturing them at Weight construction made this unnecessary.
+- A ThreadLocal that carried the query phase's Weight cache into fetch. The fetch phase does not see the query phase's `RankerQuery` instances, so the cache it carried was empty. Logged values were the same with the ThreadLocal disabled, on one node and on a three-node cluster.
+- Computing feature values in the query phase, caching them per document and rendering them in fetch. Logged values then came from boosted query-phase scores, and cache hits skipped scorers that emit extra logging (`LoggingIT.testLog` and `testLogExtraLogging` failed). The per-document `featureScoreCache` is opt-in again, and logging does not use it.
+
+## Fixes made along the way
+
+- `TermStatSupplier.entrySet()` returned the df list for every key. It now returns the list for the requested key (idf, tf, ttf or tp).
+- `TermStatQuery.TermStatWeight.extractTerms(...)` now adds all query terms to the output set.
+- `TermStatQuery.toString(String)` is implemented.
+
+## Tests
+
+`LoggingDfsConsistencyIT` indexes documents so that the document frequency of one term differs between two shards, searches for one hit on each shard with `dfs_query_then_fetch`, and checks that the logged value is the same for both.
+
+`TermStatQueryTests` and `TermStatSupplierTests` cover expression behavior, empty terms, matched and unique term counts, `extractTerms`, `toString`, and the `entrySet()` mapping.
+
+## Developer notes
+
+- Read term and collection statistics in the Weight constructor, as `TermStatWeight` and `ScriptFeature` do, when adding a feature type that uses them.
+- Logging keeps no state between the query phase and the fetch phase. State kept in a static or ThreadLocal field for fetch to pick up will not be there, because fetch works on different query instances.
+- `TermStatWeight.isCacheable(...)` returns true, so Lucene may reuse it per leaf. Logging does not depend on that.
+- To test a new statistics-based feature, copy `LoggingDfsConsistencyIT`: skew the document frequency between two shards and compare the logged value on each.

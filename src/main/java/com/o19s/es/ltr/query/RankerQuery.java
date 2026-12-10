@@ -77,19 +77,6 @@ public class RankerQuery extends Query {
      * </ul>
      */
     private static final ThreadLocal<LtrRanker.FeatureVector> CURRENT_VECTOR = new ThreadLocal<>();
-    private static final ThreadLocal<Map<Query, Weight>> PER_REQUEST_WEIGHT_CACHE = new ThreadLocal<>();
-
-    public static void setPerRequestWeightCache(Map<Query, Weight> cache) {
-        PER_REQUEST_WEIGHT_CACHE.set(cache);
-    }
-
-    public static void clearPerRequestWeightCache() {
-        PER_REQUEST_WEIGHT_CACHE.remove();
-    }
-
-    public static boolean hasPerRequestWeightCache() {
-        return PER_REQUEST_WEIGHT_CACHE.get() != null;
-    }
 
     private final LTRStats ltrStats;
     private final List<Query> queries;
@@ -193,7 +180,7 @@ public class RankerQuery extends Query {
 
     public RankerQuery toLoggerQuery(LogLtrRanker.LogConsumer consumer) {
         NullRanker newRanker = new NullRanker(features.size());
-        // Preserve the per-request Weight cache so fetch can reuse DFS-built Weights from query phase.
+        // The logger query shares this query's Weight cache.
         return new RankerQuery(
             queries,
             features,
@@ -331,17 +318,12 @@ public class RankerQuery extends Query {
             if (!cacheable) {
                 q = ((LtrRewritableQuery) q).ltrRewrite(context);
             }
-            // Rewrite the feature query with the IndexSearcher to derive a stable key across phases
-            // (avoids cache misses when fetch pre-rewrites the RankerQuery).
+            // Rewrite the feature query with the IndexSearcher so the cache key is the same whether or not the
+            // RankerQuery was rewritten beforehand.
             Query rq = q.rewrite(searcher);
             Weight cw;
             if (cacheable) {
-                // Prefer a thread-local cache if present (can be set from fetch using the query-phase cache),
-                // otherwise fall back to the instance-scoped cache captured during query-phase scoring.
-                Map<Query, Weight> cache = PER_REQUEST_WEIGHT_CACHE.get();
-                if (cache == null) {
-                    cache = perRequestWeightCache;
-                }
+                Map<Query, Weight> cache = perRequestWeightCache;
                 // The Weight depends on the boost it was created with, so the boost is part of the key.
                 Query key = boost == 1f ? rq : new BoostQuery(rq, boost);
                 cw = cache.get(key);
