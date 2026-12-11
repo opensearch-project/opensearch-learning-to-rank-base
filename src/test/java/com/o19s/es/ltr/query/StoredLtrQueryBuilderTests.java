@@ -283,7 +283,7 @@ public class StoredLtrQueryBuilderTests extends AbstractQueryTestCase<StoredLtrQ
         }
 
         @Override
-        protected FeatureStoreLoader getFeatureStoreLoader() {
+        public FeatureStoreLoader getFeatureStoreLoader() {
             return LtrTestUtils.wrapMemStore(StoredLtrQueryBuilderTests.store);
         }
     }

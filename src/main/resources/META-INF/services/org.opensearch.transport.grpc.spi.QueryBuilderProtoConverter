@@ -1,0 +1,6 @@
+#
+# Copyright OpenSearch Contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+
+com.o19s.es.ltr.query.StoredLtrQueryBuilderProtoConverter

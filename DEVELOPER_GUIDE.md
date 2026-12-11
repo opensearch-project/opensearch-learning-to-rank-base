@@ -15,6 +15,16 @@ To build the plugin and run all checks (unit tests, integration tests and code s
 ./gradlew clean build
 ```
 
+### gRPC integration test
+
+`StoredLtrQueryGrpcIT` checks that `sltr` queries work over the OpenSearch gRPC transport. It needs a cluster with the transport enabled, so it has its own task and is not part of `build` or `check`:
+
+```
+./gradlew integTestGrpc
+```
+
+The cluster listens for gRPC on port 9487. To use another port, pass `-Dtests.grpc.port=<port>`.
+
 ## Running a Local Cluster
 
 To start a local OpenSearch cluster with your build of the plugin installed:
