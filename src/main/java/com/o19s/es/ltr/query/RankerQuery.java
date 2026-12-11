@@ -24,6 +24,7 @@ import java.util.stream.Stream;
 import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.index.Term;
 import org.apache.lucene.search.BooleanClause;
+import org.apache.lucene.search.BoostQuery;
 import org.apache.lucene.search.ConstantScoreScorer;
 import org.apache.lucene.search.ConstantScoreWeight;
 import org.apache.lucene.search.DisiPriorityQueue;
@@ -82,6 +83,9 @@ public class RankerQuery extends Query {
     private final FeatureSet features;
     private final LtrRanker ranker;
     private final Map<Integer, float[]> featureScoreCache;
+    // Per-request cache of Weights for feature queries.
+    // Filled during the query phase (DFS-aware) and reused later (e.g., for logging in fetch).
+    private final Map<Query, Weight> perRequestWeightCache;
 
     private RankerQuery(
         List<Query> queries,
@@ -90,11 +94,23 @@ public class RankerQuery extends Query {
         Map<Integer, float[]> featureScoreCache,
         LTRStats ltrStats
     ) {
+        this(queries, features, ranker, featureScoreCache, ltrStats, new HashMap<>());
+    }
+
+    private RankerQuery(
+        List<Query> queries,
+        FeatureSet features,
+        LtrRanker ranker,
+        Map<Integer, float[]> featureScoreCache,
+        LTRStats ltrStats,
+        Map<Query, Weight> perRequestWeightCache
+    ) {
         this.queries = Objects.requireNonNull(queries);
         this.features = Objects.requireNonNull(features);
         this.ranker = Objects.requireNonNull(ranker);
         this.featureScoreCache = featureScoreCache;
         this.ltrStats = ltrStats;
+        this.perRequestWeightCache = Objects.requireNonNull(perRequestWeightCache);
     }
 
     /**
@@ -142,6 +158,8 @@ public class RankerQuery extends Query {
         LTRStats ltrStats
     ) {
         List<Query> queries = features.toQueries(context, params);
+        // The per-doc feature score cache stores boosted query-phase scores and skips scorers that emit extra
+        // logging, so it is only enabled on request.
         Map<Integer, float[]> featureScoreCache = null;
         if (null != featureScoreCacheFlag && featureScoreCacheFlag) {
             featureScoreCache = new HashMap<>();
@@ -162,7 +180,15 @@ public class RankerQuery extends Query {
 
     public RankerQuery toLoggerQuery(LogLtrRanker.LogConsumer consumer) {
         NullRanker newRanker = new NullRanker(features.size());
-        return new RankerQuery(queries, features, new LogLtrRanker(newRanker, consumer), featureScoreCache, ltrStats);
+        // The logger query shares this query's Weight cache.
+        return new RankerQuery(
+            queries,
+            features,
+            new LogLtrRanker(newRanker, consumer),
+            featureScoreCache,
+            ltrStats,
+            perRequestWeightCache
+        );
     }
 
     @Override
@@ -174,7 +200,7 @@ public class RankerQuery extends Query {
             rewritten |= rewrittenQuery != query;
             rewrittenQueries.add(rewrittenQuery);
         }
-        return rewritten ? new RankerQuery(rewrittenQueries, features, ranker, featureScoreCache, ltrStats) : this;
+        return rewritten ? new RankerQuery(rewrittenQueries, features, ranker, featureScoreCache, ltrStats, perRequestWeightCache) : this;
     }
 
     @SuppressWarnings("EqualsWhichDoesntCheckParameterClass")
@@ -225,6 +251,21 @@ public class RankerQuery extends Query {
         return features;
     }
 
+    /**
+     * Exposes the per-request Weight cache for reuse across phases (e.g., in fetch).
+     */
+    public Map<Query, Weight> getPerRequestWeightCache() {
+        return perRequestWeightCache;
+    }
+
+    /**
+     * Exposes the per-document feature score cache populated during query-phase scoring.
+     * Keys are absolute per-shard doc IDs (leaf doc ID + leaf docBase).
+     */
+    public Map<Integer, float[]> getFeatureScoreCache() {
+        return featureScoreCache;
+    }
+
     @Override
     public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
         if (!LTRSettings.isLTRPluginEnabled()) {
@@ -270,10 +311,30 @@ public class RankerQuery extends Query {
         FVLtrRankerWrapper ltrRankerWrapper = new FVLtrRankerWrapper(ranker);
         LtrRewriteContext context = new LtrRewriteContext(ranker, CURRENT_VECTOR::get);
         for (Query q : queries) {
-            if (q instanceof LtrRewritableQuery) {
+            // Queries that are rewritten against the per-weight LtrRewriteContext are bound to this weight's
+            // ranker wrapper and feature vector supplier. They must not be cached or shared across weights, and
+            // some (e.g. FVDerivedExpressionQuery) deliberately do not support hashCode/equals.
+            boolean cacheable = !(q instanceof LtrRewritableQuery);
+            if (!cacheable) {
                 q = ((LtrRewritableQuery) q).ltrRewrite(context);
             }
-            weights.add(searcher.createWeight(q, ScoreMode.COMPLETE, boost));
+            // Rewrite the feature query with the IndexSearcher so the cache key is the same whether or not the
+            // RankerQuery was rewritten beforehand.
+            Query rq = q.rewrite(searcher);
+            Weight cw;
+            if (cacheable) {
+                Map<Query, Weight> cache = perRequestWeightCache;
+                // The Weight depends on the boost it was created with, so the boost is part of the key.
+                Query key = boost == 1f ? rq : new BoostQuery(rq, boost);
+                cw = cache.get(key);
+                if (cw == null) {
+                    cw = searcher.createWeight(rq, ScoreMode.COMPLETE, boost);
+                    cache.put(key, cw);
+                }
+            } else {
+                cw = searcher.createWeight(rq, ScoreMode.COMPLETE, boost);
+            }
+            weights.add(cw);
         }
         return new RankerWeight(this, weights, ltrRankerWrapper, features, featureScoreCache);
     }
@@ -306,8 +367,7 @@ public class RankerQuery extends Query {
 
         public void extractTerms(Set<Term> terms) {
             for (Weight w : weights) {
-                // w.extractTerms(terms);
-                QueryVisitor.termCollector(terms);
+                w.getQuery().visit(QueryVisitor.termCollector(terms));
             }
         }
 
