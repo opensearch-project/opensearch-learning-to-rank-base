@@ -225,6 +225,7 @@ testClusters.register("integTest") {
 tasks.named("check").configure {
   dependsOn(integTest)
   dependsOn("integTestMultiCluster")
+  dependsOn("integTestMultiNode")
   dependsOn(spotlessCheck)
 }
 
@@ -242,12 +243,32 @@ integTest {
   }
 }
 
-// RestoreToNewClusterIT needs a second cluster, so it runs only in integTestMultiCluster
+// RestoreToNewClusterIT needs a second cluster, so it runs only in integTestMultiCluster.
+// LoggingDfsMultiNodeIT needs a cluster with several nodes, so it runs only in integTestMultiNode.
 ['integTest', 'javaRestTest'].each { name ->
   tasks.named(name).configure {
     filter {
       excludeTestsMatching "com.o19s.es.ltr.RestoreToNewClusterIT"
+      excludeTestsMatching "com.o19s.es.ltr.logging.LoggingDfsMultiNodeIT"
     }
+  }
+}
+
+// Three nodes, so that the shards of an index are on different nodes and the search phases cross the transport layer.
+testClusters.register('integTestMultiNode') {
+  numberOfNodes = 3
+  plugin(project.tasks.bundlePlugin.archiveFile)
+}
+
+// Created with `task`, not tasks.register, for the same reason as integTestMultiCluster below.
+task integTestMultiNode(type: RestIntegTestTask) {
+  description = "Run the integration tests that need a cluster with several nodes"
+  testClassesDirs = sourceSets.javaRestTest.output.classesDirs
+  classpath = sourceSets.javaRestTest.runtimeClasspath
+  dependsOn "bundlePlugin"
+  systemProperty 'tests.security.manager', 'false'
+  filter {
+    includeTestsMatching "com.o19s.es.ltr.logging.LoggingDfsMultiNodeIT"
   }
 }
 

@@ -227,6 +227,59 @@ public class LoggingDfsConsistencyIT extends BaseIntegrationTest {
         );
     }
 
+    private static final String MATCH_SET = "match_set";
+    private static final String MATCH_FEATURE = "match_feature";
+
+    private void prepareMatchFeature() throws Exception {
+        List<StoredFeature> features = new ArrayList<>(1);
+        features
+            .add(new StoredFeature(MATCH_FEATURE, List.of("query"), "mustache", QueryBuilders.matchQuery(FIELD, "{{query}}").toString()));
+        addElement(new StoredFeatureSet(MATCH_SET, features));
+    }
+
+    private float loggedMatchValue(String id, boolean rescoreOnly) throws Exception {
+        StoredLtrQueryBuilder ltr = new StoredLtrQueryBuilder(LtrTestUtils.nullLoader())
+            .featureSetName(MATCH_SET)
+            .params(Collections.singletonMap("query", TERM))
+            .queryName("test")
+            .boost(1.0f);
+        SearchSourceBuilder source = new SearchSourceBuilder().fetchSource(false).size(1);
+        if (rescoreOnly) {
+            source
+                .query(QueryBuilders.idsQuery().addIds(id))
+                .addRescorer(new QueryRescorerBuilder(new WrapperQueryBuilder(ltr.toString())))
+                .ext(Collections.singletonList(new LoggingSearchExtBuilder().addRescoreLogging(LOGGER, 0, true)));
+        } else {
+            source
+                .query(QueryBuilders.boolQuery().must(new WrapperQueryBuilder(ltr.toString())).filter(QueryBuilders.idsQuery().addIds(id)))
+                .ext(Collections.singletonList(new LoggingSearchExtBuilder().addQueryLogging(LOGGER, "test", false)));
+        }
+        SearchResponse resp = client().prepareSearch(INDEX).setSearchType(SearchType.DFS_QUERY_THEN_FETCH).setSource(source).get();
+        SearchHit hit = resp.getHits().getAt(0);
+        Map<String, List<Map<String, Object>>> logs = hit.getFields().get("_ltrlog").getValue();
+        for (Map<String, Object> entry : logs.get(LOGGER)) {
+            if (MATCH_FEATURE.equals(entry.get("name"))) {
+                return (Float) entry.get("value");
+            }
+        }
+        fail("Feature " + MATCH_FEATURE + " not found in logs");
+        return Float.NaN;
+    }
+
+    public void testDfsQueryThenFetch_MatchFeatureNamedQueryLogsUseGlobalStats() throws Exception {
+        prepareMatchFeature();
+        List<String> ids = new ArrayList<>(buildTwoShardIndexWithDfSkew().keySet());
+        Collections.sort(ids);
+        assertEquals(loggedMatchValue(ids.get(0), false), loggedMatchValue(ids.get(1), false), 0.0f);
+    }
+
+    public void testDfsQueryThenFetch_MatchFeatureRescoreOnlyLogsUseGlobalStats() throws Exception {
+        prepareMatchFeature();
+        List<String> ids = new ArrayList<>(buildTwoShardIndexWithDfSkew().keySet());
+        Collections.sort(ids);
+        assertEquals(loggedMatchValue(ids.get(0), true), loggedMatchValue(ids.get(1), true), 0.0f);
+    }
+
     private float getLoggedFeatureValue(SearchResponse resp) {
         SearchHits hits = resp.getHits();
         assertEquals(1, hits.getHits().length);

@@ -32,7 +32,9 @@ Earlier versions of this change tried other approaches. None is in the code.
 
 ## Tests
 
-`LoggingDfsConsistencyIT` indexes documents so that the document frequency of one term differs between two shards, searches for one hit on each shard with `dfs_query_then_fetch`, and checks that the logged value is the same for both.
+`LoggingDfsConsistencyIT` indexes documents so that the document frequency of one term differs between two shards, searches for one hit on each shard with `dfs_query_then_fetch`, and checks that the logged value is the same for both. It covers a script feature and a `match` feature, each logged through a named query and through a rescore only.
+
+`LoggingDfsMultiNodeIT` runs the same checks over REST on a three-node cluster whose two shards are on different nodes. For the script feature it also checks that the logged df equals the global df. It runs in the `integTestMultiNode` task, not in `integTest`.
 
 `TermStatQueryTests` and `TermStatSupplierTests` cover expression behavior, empty terms, matched and unique term counts, `extractTerms`, `toString`, and the `entrySet()` mapping.
 
