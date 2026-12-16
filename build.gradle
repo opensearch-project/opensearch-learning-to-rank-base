@@ -74,6 +74,7 @@ opensearchplugin {
   name 'opensearch-ltr'
   description 'Learning to Rank Query w/ RankLib Models'
   classname 'com.o19s.es.ltr.LtrQueryParserPlugin'
+  extendedPlugins = ['transport-grpc']
   // license of the plugin, may be different than the above license
   licenseFile = rootProject.file('LICENSE.txt')
   // copyright notices, may be different than the above notice
@@ -145,6 +146,16 @@ dependencies {
   implementation 'org.slf4j:slf4j-api:2.0.17'
   testImplementation 'org.slf4j:slf4j-simple:2.0.17'
   implementation "org.opensearch:common-utils:${common_utils_version}"
+  compileOnly "org.opensearch.plugin:transport-grpc-spi:${opensearch_version}"
+  compileOnly "org.opensearch:protobufs:${versions.opensearchprotobufs}"
+
+  // gRPC client used only by the gRPC integration test; versions come from the OpenSearch version catalog
+  // so they match the jars bundled in the transport-grpc module.
+  javaRestTestImplementation "org.opensearch:protobufs:${versions.opensearchprotobufs}"
+  javaRestTestImplementation "io.grpc:grpc-api:${versions.grpc}"
+  javaRestTestImplementation "io.grpc:grpc-stub:${versions.grpc}"
+  javaRestTestImplementation "io.grpc:grpc-protobuf:${versions.grpc}"
+  javaRestTestRuntimeOnly "io.grpc:grpc-netty-shaded:${versions.grpc}"
 
   runtimeOnly 'org.locationtech.spatial4j:spatial4j:0.7'
   runtimeOnly 'org.locationtech.jts:jts-core:1.15.0'
@@ -247,6 +258,7 @@ integTest {
   tasks.named(name).configure {
     filter {
       excludeTestsMatching "com.o19s.es.ltr.RestoreToNewClusterIT"
+      excludeTestsMatching "com.o19s.es.ltr.query.StoredLtrQueryGrpcIT"
     }
   }
 }
@@ -274,6 +286,28 @@ task integTestMultiCluster(type: RestIntegTestTask) {
   nonInputProperties.systemProperty('tests.second_cluster', "${-> testClusters.integTestSecondCluster.allHttpSocketURI.join(',')}")
   filter {
     includeTestsMatching "com.o19s.es.ltr.RestoreToNewClusterIT"
+  }
+}
+
+// StoredLtrQueryGrpcIT needs a cluster with the gRPC transport enabled, so it runs only in integTestGrpc.
+// It is not part of `check`: run it with `./gradlew integTestGrpc`.
+// The task has the same name as its cluster, which is how RestIntegTestTask finds the cluster to start.
+def grpcPort = System.getProperty("tests.grpc.port", "9487")
+testClusters.register("integTestGrpc") {
+  plugin(project.tasks.bundlePlugin.archiveFile)
+  setting 'aux.transport.types', '[transport-grpc]'
+  setting 'aux.transport.transport-grpc.port', grpcPort
+}
+
+tasks.register('integTestGrpc', RestIntegTestTask) {
+  description = "Run integration tests that need the gRPC transport"
+  testClassesDirs = sourceSets.javaRestTest.output.classesDirs
+  classpath = sourceSets.javaRestTest.runtimeClasspath
+  dependsOn "bundlePlugin"
+  systemProperty 'tests.security.manager', 'false'
+  systemProperty 'tests.grpc.port', grpcPort
+  filter {
+    includeTestsMatching "com.o19s.es.ltr.query.StoredLtrQueryGrpcIT"
   }
 }
 
