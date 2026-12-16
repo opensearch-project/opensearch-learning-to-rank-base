@@ -47,8 +47,8 @@ eclipse-build
 
 bin/*
 
-// vscode
+# vscode
 .vscode/
 
-// JetBrains shelf
+# JetBrains shelf
 .shelf/
