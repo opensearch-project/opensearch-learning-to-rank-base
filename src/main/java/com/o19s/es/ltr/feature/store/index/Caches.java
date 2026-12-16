@@ -26,6 +26,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import org.apache.logging.log4j.LogManager;
@@ -55,13 +58,26 @@ public class Caches {
     static final String MAX_MEM_KEY = "ltr.caches.max_mem";
     public static final Setting<ByteSizeValue> LTR_CACHE_MEM_SETTING;
     public static final Setting<TimeValue> LTR_CACHE_EXPIRE_AFTER_WRITE = Setting
-        .timeSetting("ltr.caches.expire_after_write", TimeValue.timeValueHours(1), TimeValue.timeValueNanos(0), Setting.Property.NodeScope);
+        .timeSetting(
+            "ltr.caches.expire_after_write",
+            TimeValue.timeValueHours(1),
+            TimeValue.timeValueNanos(0),
+            Setting.Property.NodeScope,
+            Setting.Property.Dynamic
+        );
     public static final Setting<TimeValue> LTR_CACHE_EXPIRE_AFTER_READ = Setting
-        .timeSetting("ltr.caches.expire_after_read", TimeValue.timeValueHours(1), TimeValue.timeValueNanos(0), Setting.Property.NodeScope);
+        .timeSetting(
+            "ltr.caches.expire_after_read",
+            TimeValue.timeValueHours(1),
+            TimeValue.timeValueNanos(0),
+            Setting.Property.NodeScope,
+            Setting.Property.Dynamic
+        );
 
-    private final Cache<CacheKey, Feature> featureCache;
-    private final Cache<CacheKey, FeatureSet> featureSetCache;
-    private final Cache<CacheKey, CompiledLtrModel> modelCache;
+    // Expiry cannot be changed on a built Cache, so changing it swaps in new instances (see rebuild()).
+    private volatile Cache<CacheKey, Feature> featureCache;
+    private volatile Cache<CacheKey, FeatureSet> featureSetCache;
+    private volatile Cache<CacheKey, CompiledLtrModel> modelCache;
 
     /**
      * The limit bounds each of the three caches (feature, feature set, model) independently, so the real
@@ -100,23 +116,46 @@ public class Caches {
 
     private final Map<String, PerStoreStats> perStoreStats = new ConcurrentHashMap<>();
     private volatile ByteSizeValue maxWeight;
+    private volatile TimeValue expireAfterWrite;
+    private volatile TimeValue expireAfterAccess;
     private volatile ThreadPool threadPool;
+    /**
+     * Identifies the current set of caches. Stats accounting is only applied for the current generation, so
+     * entries that land in, or are removed from, a replaced cache cannot skew {@code perStoreStats}. The lock
+     * makes "check generation, then update stats" atomic with respect to a rebuild clearing the stats.
+     */
+    private volatile Object generation = new Object();
+    private final ReadWriteLock statsLock = new ReentrantReadWriteLock();
 
     public Caches(TimeValue expAfterWrite, TimeValue expAfterAccess, ByteSizeValue maxWeight) {
-        this.featureCache = configCache(CacheBuilder.<CacheKey, Feature>builder(), expAfterWrite, expAfterAccess, maxWeight)
-            .weigher(Caches::weigther)
-            .removalListener((l) -> this.onRemove(l.getKey(), l.getValue()))
-            .build();
-        this.featureSetCache = configCache(CacheBuilder.<CacheKey, FeatureSet>builder(), expAfterWrite, expAfterAccess, maxWeight)
-            .weigher(Caches::weigther)
-            .removalListener((l) -> this.onRemove(l.getKey(), l.getValue()))
-            .build();
-        this.modelCache = configCache(CacheBuilder.<CacheKey, CompiledLtrModel>builder(), expAfterWrite, expAfterAccess, maxWeight)
-            .weigher((s, w) -> w.ramBytesUsed())
-            .removalListener((l) -> this.onRemove(l.getKey(), l.getValue()))
-            .build();
+        this.expireAfterWrite = expAfterWrite;
+        this.expireAfterAccess = expAfterAccess;
         this.maxWeight = maxWeight;
+        this.featureCache = buildFeatureCache(generation);
+        this.featureSetCache = buildFeatureSetCache(generation);
+        this.modelCache = buildModelCache(generation);
         warnIfAggregateExceedsHeap(maxWeight);
+    }
+
+    private Cache<CacheKey, Feature> buildFeatureCache(Object gen) {
+        return configCache(CacheBuilder.<CacheKey, Feature>builder(), expireAfterWrite, expireAfterAccess, maxWeight)
+            .weigher(Caches::weigther)
+            .removalListener((l) -> this.onRemove(gen, l.getKey(), l.getValue()))
+            .build();
+    }
+
+    private Cache<CacheKey, FeatureSet> buildFeatureSetCache(Object gen) {
+        return configCache(CacheBuilder.<CacheKey, FeatureSet>builder(), expireAfterWrite, expireAfterAccess, maxWeight)
+            .weigher(Caches::weigther)
+            .removalListener((l) -> this.onRemove(gen, l.getKey(), l.getValue()))
+            .build();
+    }
+
+    private Cache<CacheKey, CompiledLtrModel> buildModelCache(Object gen) {
+        return configCache(CacheBuilder.<CacheKey, CompiledLtrModel>builder(), expireAfterWrite, expireAfterAccess, maxWeight)
+            .weigher((s, w) -> w.ramBytesUsed())
+            .removalListener((l) -> this.onRemove(gen, l.getKey(), l.getValue()))
+            .build();
     }
 
     /** Evicting down to a smaller limit can take a while, so keep it off the cluster applier thread. */
@@ -147,6 +186,54 @@ public class Caches {
                 refresh();
             }
         }
+    }
+
+    /**
+     * Applies a new expire-after-write interval. The underlying cache cannot change expiry in place, so all
+     * three caches are replaced and start empty; per-cache hit, miss and eviction counters restart at zero.
+     */
+    public synchronized void setExpireAfterWrite(TimeValue newValue) {
+        if (newValue.equals(expireAfterWrite)) {
+            return;
+        }
+        logger.info("{} updated from [{}] to [{}]", "ltr.caches.expire_after_write", expireAfterWrite, newValue);
+        expireAfterWrite = newValue;
+        rebuild();
+    }
+
+    /** See {@link #setExpireAfterWrite(TimeValue)}; the same rebuild applies. */
+    public synchronized void setExpireAfterAccess(TimeValue newValue) {
+        if (newValue.equals(expireAfterAccess)) {
+            return;
+        }
+        logger.info("{} updated from [{}] to [{}]", "ltr.caches.expire_after_read", expireAfterAccess, newValue);
+        expireAfterAccess = newValue;
+        rebuild();
+    }
+
+    /**
+     * Replaces all three caches and resets the per-store stats. The old caches are invalidated for hygiene, but
+     * their removal listeners are ignored because they belong to a past generation; the stats are cleared
+     * outright instead. Loads still in flight against an old cache are likewise ignored (see {@link #cacheLoad}).
+     */
+    private void rebuild() {
+        Cache<CacheKey, Feature> oldFeatures = featureCache;
+        Cache<CacheKey, FeatureSet> oldFeatureSets = featureSetCache;
+        Cache<CacheKey, CompiledLtrModel> oldModels = modelCache;
+        statsLock.writeLock().lock();
+        try {
+            Object newGeneration = new Object();
+            featureCache = buildFeatureCache(newGeneration);
+            featureSetCache = buildFeatureSetCache(newGeneration);
+            modelCache = buildModelCache(newGeneration);
+            generation = newGeneration;
+            perStoreStats.clear();
+        } finally {
+            statsLock.writeLock().unlock();
+        }
+        oldFeatures.invalidateAll();
+        oldFeatureSets.invalidateAll();
+        oldModels.invalidateAll();
     }
 
     /**
@@ -207,36 +294,62 @@ public class Caches {
         this(LTR_CACHE_EXPIRE_AFTER_WRITE.get(settings), LTR_CACHE_EXPIRE_AFTER_READ.get(settings), LTR_CACHE_MEM_SETTING.get(settings));
     }
 
-    private void onAdd(CacheKey k, Object acc) {
-        perStoreStats.compute(k.getStoreName(), (k2, v) -> v != null ? v.add(acc) : new PerStoreStats(acc));
+    private void onAdd(Object gen, CacheKey k, Object acc) {
+        statsLock.readLock().lock();
+        try {
+            if (gen == generation) {
+                perStoreStats.compute(k.getStoreName(), (k2, v) -> v != null ? v.add(acc) : new PerStoreStats(acc));
+            }
+        } finally {
+            statsLock.readLock().unlock();
+        }
     }
 
-    private void onRemove(CacheKey k, Object acc) {
-        perStoreStats.compute(k.getStoreName(), (k2, v) -> {
-            assert v != null;
-            // return null should remove the entry
-            return v.remove(acc) > 0 ? v : null;
-        });
+    private void onRemove(Object gen, CacheKey k, Object acc) {
+        statsLock.readLock().lock();
+        try {
+            if (gen != generation) {
+                return;
+            }
+            perStoreStats.compute(k.getStoreName(), (k2, v) -> {
+                assert v != null;
+                // return null should remove the entry
+                return v.remove(acc) > 0 ? v : null;
+            });
+        } finally {
+            statsLock.readLock().unlock();
+        }
     }
 
     Feature loadFeature(CacheKey key, CheckedFunction<String, Feature, IOException> loader) throws IOException {
-        return cacheLoad(key, featureCache, loader);
+        return cacheLoad(key, () -> featureCache, loader);
     }
 
     FeatureSet loadFeatureSet(CacheKey key, CheckedFunction<String, FeatureSet, IOException> loader) throws IOException {
-        return cacheLoad(key, featureSetCache, loader);
+        return cacheLoad(key, () -> featureSetCache, loader);
     }
 
     CompiledLtrModel loadModel(CacheKey key, CheckedFunction<String, CompiledLtrModel, IOException> loader) throws IOException {
-        return cacheLoad(key, modelCache, loader);
+        return cacheLoad(key, () -> modelCache, loader);
     }
 
-    private <E> E cacheLoad(CacheKey key, Cache<CacheKey, E> cache, CheckedFunction<String, E, IOException> loader) throws IOException {
+    private <E> E cacheLoad(CacheKey key, Supplier<Cache<CacheKey, E>> cacheRef, CheckedFunction<String, E, IOException> loader)
+        throws IOException {
+        // The cache and its generation must be read together, or a rebuild in between would pair them wrongly.
+        final Cache<CacheKey, E> cache;
+        final Object gen;
+        statsLock.readLock().lock();
+        try {
+            cache = cacheRef.get();
+            gen = generation;
+        } finally {
+            statsLock.readLock().unlock();
+        }
         try {
             return cache.computeIfAbsent(key, (k) -> {
                 E elt = loader.apply(k.getId());
                 if (elt != null) {
-                    onAdd(k, elt);
+                    onAdd(gen, k, elt);
                 }
                 return elt;
             });
