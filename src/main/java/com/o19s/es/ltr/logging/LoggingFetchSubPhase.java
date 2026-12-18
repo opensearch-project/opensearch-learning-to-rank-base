@@ -29,6 +29,7 @@ import org.apache.lucene.index.LeafReaderContext;
 import org.apache.lucene.search.BooleanClause;
 import org.apache.lucene.search.BooleanQuery;
 import org.apache.lucene.search.BoostQuery;
+import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.Query;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.Scorer;
@@ -89,7 +90,8 @@ public class LoggingFetchSubPhase implements FetchSubPhase {
             return null;
         }
 
-        Weight w = context.searcher().rewrite(builder.build()).createWeight(context.searcher(), ScoreMode.COMPLETE, 1.0F);
+        IndexSearcher searcher = context.searcher();
+        Weight w = searcher.rewrite(builder.build()).createWeight(searcher, ScoreMode.COMPLETE, 1.0F);
 
         return new LoggingFetchSubPhaseProcessor(w, loggers);
     }
@@ -262,6 +264,10 @@ public class LoggingFetchSubPhase implements FetchSubPhase {
                 currentLog.add(logEntry);
             }
             return extraLogging;
+        }
+
+        int featureCount() {
+            return set.size();
         }
 
         void nextDoc(SearchHit hit) {

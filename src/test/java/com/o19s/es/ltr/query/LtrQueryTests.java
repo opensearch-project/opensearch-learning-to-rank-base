@@ -44,12 +44,14 @@ import org.apache.lucene.search.IndexSearcher;
 import org.apache.lucene.search.MatchAllDocsQuery;
 import org.apache.lucene.search.PhraseQuery;
 import org.apache.lucene.search.Query;
+import org.apache.lucene.search.QueryVisitor;
 import org.apache.lucene.search.Scorable;
 import org.apache.lucene.search.ScoreDoc;
 import org.apache.lucene.search.ScoreMode;
 import org.apache.lucene.search.SimpleCollector;
 import org.apache.lucene.search.TermQuery;
 import org.apache.lucene.search.TopDocs;
+import org.apache.lucene.search.Weight;
 import org.apache.lucene.search.similarities.AfterEffectB;
 import org.apache.lucene.search.similarities.AxiomaticF3LOG;
 import org.apache.lucene.search.similarities.BM25Similarity;
@@ -88,6 +90,7 @@ import com.o19s.es.ltr.feature.PrebuiltFeatureSet;
 import com.o19s.es.ltr.feature.PrebuiltLtrModel;
 import com.o19s.es.ltr.ranker.LogLtrRanker;
 import com.o19s.es.ltr.ranker.LtrRanker;
+import com.o19s.es.ltr.ranker.linear.LinearRanker;
 import com.o19s.es.ltr.ranker.normalizer.FeatureNormalizingRanker;
 import com.o19s.es.ltr.ranker.normalizer.Normalizer;
 import com.o19s.es.ltr.ranker.normalizer.StandardFeatureNormalizer;
@@ -450,6 +453,73 @@ public class LtrQueryTests extends LuceneTestCase {
         List<Query> features = Arrays.asList(new TermQuery(new Term("field", userQuery.split(" ")[0])), blended);
 
         checkModelWithFeatures(toPrebuildFeatureWithNoName(features), null, null);
+    }
+
+    /**
+     * Queries rewritten through {@link LtrRewritableQuery} are bound to a single weight's feature vector supplier, so
+     * the per-request Weight cache must neither hash them nor reuse them (FVDerivedExpressionQuery asserts on hashCode).
+     */
+    public void testLtrRewritableQueriesBypassWeightCache() throws IOException {
+        PrebuiltFeature feature = new PrebuiltFeature(null, new NoHashRewritableQuery());
+        PrebuiltLtrModel model = new PrebuiltLtrModel(
+            "linear",
+            new LinearRanker(new float[] { 1f }),
+            new PrebuiltFeatureSet(null, Collections.singletonList(feature))
+        );
+        RankerQuery query = RankerQuery.build(model, ltrStats);
+        searcherUnderTest.createWeight(searcherUnderTest.rewrite(query), ScoreMode.COMPLETE, 1f);
+        searcherUnderTest.createWeight(searcherUnderTest.rewrite(query), ScoreMode.COMPLETE, 1f);
+        assertTrue(query.getPerRequestWeightCache().isEmpty());
+    }
+
+    private static class NoHashRewritableQuery extends Query implements LtrRewritableQuery {
+        @Override
+        public Query ltrRewrite(LtrRewriteContext context) {
+            return new NoHashQuery();
+        }
+
+        @Override
+        public String toString(String field) {
+            return "no_hash_rewritable";
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {}
+
+        @Override
+        public boolean equals(Object obj) {
+            return sameClassAs(obj);
+        }
+
+        @Override
+        public int hashCode() {
+            return classHash();
+        }
+    }
+
+    private static class NoHashQuery extends Query {
+        @Override
+        public Weight createWeight(IndexSearcher searcher, ScoreMode scoreMode, float boost) throws IOException {
+            return new MatchAllDocsQuery().createWeight(searcher, scoreMode, boost);
+        }
+
+        @Override
+        public String toString(String field) {
+            return "no_hash";
+        }
+
+        @Override
+        public void visit(QueryVisitor visitor) {}
+
+        @Override
+        public boolean equals(Object obj) {
+            throw new AssertionError("must not be compared");
+        }
+
+        @Override
+        public int hashCode() {
+            throw new AssertionError("must not be hashed");
+        }
     }
 
     private List<PrebuiltFeature> toPrebuildFeatureWithNoName(List<Query> features) {
