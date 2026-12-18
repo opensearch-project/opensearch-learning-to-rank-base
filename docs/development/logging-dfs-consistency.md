@@ -6,7 +6,7 @@ Feature logging gives the same values on every shard under `dfs_query_then_fetch
 
 The fetch phase builds its own Weights. `LoggingFetchSubPhase.getProcessor` collects the `RankerQuery` of every log spec (named query or rescore) into one boolean query, rewrites it, and creates a single Weight with `ScoreMode.COMPLETE`. `LoggingFetchSubPhaseProcessor` then scores each hit against that Weight and writes the feature values into the `_ltrlog` field.
 
-Nothing from the query phase is reused. The `RankerQuery` instances in the fetch phase are not the ones that scored in the query phase, and their Weight caches start empty. The values are global because each statistic-based feature reads its statistics from the `IndexSearcher` when its Weight is constructed, and under `dfs_query_then_fetch` the searcher returns the global values:
+With more than one shard, nothing from the query phase is reused. Each phase builds its own `RankerQuery` instances on each shard, so the Weight caches in the fetch phase start empty. A search that touches a single shard is the exception: the query and fetch phases run in the same context, the fetch phase sees the same `RankerQuery` instances, and it can hit entries the query phase added to their Weight cache. Logged values do not depend on this, because a single shard's statistics are the global statistics. The values are global because each statistic-based feature reads its statistics from the `IndexSearcher` when its Weight is constructed, and under `dfs_query_then_fetch` the searcher returns the global values:
 
 - `TermStatQuery.TermStatWeight` builds the `TermStates` and captures `TermStatistics` (docFreq, totalTermFreq) and the field doc count through `IndexSearcher.termStatistics()` and `collectionStatistics()`. `TermStatScorer` passes them to `TermStatSupplier.bumpPrecomputed(...)`, which computes df, idf, tf, ttf and tp from the captured values.
 - `ScriptFeature` does the same for term statistics injected into scripts (`params.termStats`), in its Weight constructor.
@@ -21,7 +21,7 @@ Nothing from the query phase is reused. The `RankerQuery` instances in the fetch
 Earlier versions of this change tried other approaches. None is in the code.
 
 - Priming the statistics by hand in `LoggingFetchSubPhase` before creating the Weight. Capturing them at Weight construction made this unnecessary.
-- A ThreadLocal that carried the query phase's Weight cache into fetch. The fetch phase does not see the query phase's `RankerQuery` instances, so the cache it carried was empty. Logged values were the same with the ThreadLocal disabled, on one node and on a three-node cluster.
+- A ThreadLocal that carried the query phase's Weight cache into fetch. With more than one shard the fetch phase does not see the query phase's `RankerQuery` instances, so the cache it carried was empty. Logged values were the same with the ThreadLocal disabled, on one node and on a three-node cluster.
 - Computing feature values in the query phase, caching them per document and rendering them in fetch. Logged values then came from boosted query-phase scores, and cache hits skipped scorers that emit extra logging (`LoggingIT.testLog` and `testLogExtraLogging` failed). The per-document `featureScoreCache` is opt-in again, and logging does not use it.
 
 ## Fixes made along the way
@@ -41,6 +41,6 @@ Earlier versions of this change tried other approaches. None is in the code.
 ## Developer notes
 
 - Read term and collection statistics in the Weight constructor, as `TermStatWeight` and `ScriptFeature` do, when adding a feature type that uses them.
-- Logging keeps no state between the query phase and the fetch phase. State kept in a static or ThreadLocal field for fetch to pick up will not be there, because fetch works on different query instances.
+- Logging does not rely on state carried from the query phase to the fetch phase. With more than one shard, fetch works on different query instances, so state kept in a static or ThreadLocal field for it to pick up will not be there.
 - `TermStatWeight.isCacheable(...)` returns true, so Lucene may reuse it per leaf. Logging does not depend on that.
 - To test a new statistics-based feature, copy `LoggingDfsConsistencyIT`: skew the document frequency between two shards and compare the logged value on each.

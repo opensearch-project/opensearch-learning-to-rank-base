@@ -83,8 +83,9 @@ public class RankerQuery extends Query {
     private final FeatureSet features;
     private final LtrRanker ranker;
     private final Map<Integer, float[]> featureScoreCache;
-    // Per-request cache of Weights for feature queries.
-    // Filled during the query phase (DFS-aware) and reused later (e.g., for logging in fetch).
+    // Cache of Weights for feature queries, shared with the queries returned by toLoggerQuery() and rewrite().
+    // A single-shard search runs the query and fetch phases in one context, so fetch logging can hit entries
+    // the query phase added. With more than one shard each phase builds new RankerQuery instances and starts empty.
     private final Map<Query, Weight> perRequestWeightCache;
 
     private RankerQuery(
