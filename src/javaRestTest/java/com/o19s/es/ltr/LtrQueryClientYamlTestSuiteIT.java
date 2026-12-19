@@ -87,13 +87,17 @@ public class LtrQueryClientYamlTestSuiteIT extends OpenSearchClientYamlSuiteTest
         return builder.build();
     }
 
+    /**
+     * Removes the stores through the plugin. The store indices are system indices, and with system index
+     * protection enabled a REST delete of the index is forbidden, even for an admin user.
+     */
     @After
     protected void wipeLtrIndices() throws IOException {
-        Request delete = new Request("DELETE", "/.ltrstore*");
-        delete.addParameter("ignore_unavailable", "true");
-        delete.addParameter("allow_no_indices", "true");
-        delete.addParameter("expand_wildcards", "all");
-        adminClient().performRequest(delete);
+        Map<?, ?> stores = (Map<?, ?>) entityAsMap(adminClient().performRequest(new Request("GET", "/_ltr"))).get("stores");
+        for (Object store : stores.keySet()) {
+            String path = "_default_".equals(store) ? "/_ltr" : "/_ltr/" + store;
+            adminClient().performRequest(new Request("DELETE", path));
+        }
     }
 
     protected static void configureHttpsClient(RestClientBuilder builder, Settings settings) {
